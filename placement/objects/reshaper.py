@@ -50,7 +50,8 @@ def reshape(ctx, inventories, allocations):
     # in this transaction. We keep a cache of these because as we perform the
     # various operations on the providers, their generations increment and we
     # want to "inject" the changed resource provider objects into the
-    # AllocationList's objects before calling AllocationList.replace_all().
+    # AllocationList's objects before calling
+    # alloc_obj.replace_all_in_transaction().
     # We start with the providers in the allocation objects, but only use one
     # if we don't find it in the inventories.
     affected_providers = {alloc.resource_provider.uuid: alloc.resource_provider
@@ -102,9 +103,11 @@ def reshape(ctx, inventories, allocations):
         if rp_uuid in affected_providers:
             alloc.resource_provider = affected_providers[rp_uuid]
 
-    # Now we can replace all the allocations
+    # Now we can replace all the allocations within the active reshape
+    # transaction (do not retry on generation conflicts inside this
+    # transaction).
     LOG.debug("reshaping: attempting allocation replacement")
-    alloc_obj.replace_all(ctx, allocations)
+    alloc_obj.replace_all_in_transaction(ctx, allocations)
 
     # And finally, we can set the inventories to their actual desired state.
     for rp, new_inv_list in inventories.items():

@@ -30,7 +30,6 @@ from placement.handlers import allocation
 from placement.handlers import inventory
 from placement.handlers import util as data_util
 from placement import microversion
-from placement.objects import reshaper
 from placement.objects import resource_provider as rp_obj
 from placement.policies import reshaper as policies
 from placement.schemas import reshaper as schema
@@ -104,13 +103,12 @@ def reshape(req):
 
     try:
         try:
-            # NOTE(melwitt): Group the consumer and allocation database updates
+            # NOTE(melwitt): Group the consumer and reshape database updates
             # in a single transaction so that updates get rolled back
-            # automatically in the event of a consumer generation conflict.
-            data_util.update_consumers_and_create_allocations(
+            # automatically in the event of a generation conflict.
+            data_util.update_consumers_and_reshape(
                 context, consumers.values(), requested_attrs,
-                lambda: reshaper.reshape(context, inventory_by_rp,
-                                         allocation_objects))
+                inventory_by_rp, allocation_objects)
         except Exception:
             with excutils.save_and_reraise_exception():
                 allocation.delete_consumers(new_consumers_created)

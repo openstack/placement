@@ -452,12 +452,12 @@ def _set_allocations_for_consumer(req, schema):
 
     try:
         try:
-            # NOTE(melwitt): Group the consumer and allocation database updates
-            # in a single transaction so that updates get rolled back
-            # automatically in the event of a consumer generation conflict.
-            data_util.update_consumers_and_create_allocations(
+            # Group the consumer and allocation database updates in a single
+            # transaction per retry attempt so that updates get rolled back
+            # automatically on conflict and retries see a fresh DB snapshot.
+            data_util.update_consumers_and_replace_allocations(
                 context, [consumer], {consumer_uuid: request_attr},
-                lambda: alloc_obj.replace_all(context, allocation_objects))
+                allocation_objects)
             LOG.debug("Successfully wrote allocations %s", allocation_objects)
         except Exception:
             with excutils.save_and_reraise_exception():
@@ -552,12 +552,11 @@ def set_allocations(req):
 
     try:
         try:
-            # NOTE(melwitt): Group the consumer and allocation database updates
-            # in a single transaction so that updates get rolled back
-            # automatically in the event of a consumer generation conflict.
-            data_util.update_consumers_and_create_allocations(
-                context, consumers.values(), requested_attrs,
-                lambda: alloc_obj.replace_all(context, allocations))
+            # Group the consumer and allocation database updates in a single
+            # transaction per retry attempt so that updates get rolled back
+            # automatically on conflict and retries see a fresh DB snapshot.
+            data_util.update_consumers_and_replace_allocations(
+                context, consumers.values(), requested_attrs, allocations)
             LOG.debug("Successfully wrote allocations %s", allocations)
         except Exception:
             with excutils.save_and_reraise_exception():

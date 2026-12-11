@@ -369,13 +369,14 @@ def _get_allocations_by_consumer_uuid(ctx, consumer_uuid):
     return [dict(r._mapping) for r in ctx.session.execute(sel)]
 
 
-@oslo_db_api.wrap_db_retry(max_retries=5, retry_on_deadlock=True)
-@db_api.placement_context_manager.writer
-def _set_allocations(context, allocs):
-    """Write a set of allocations.
+def replace_all_in_transaction(context, allocs):
+    """Write a set of allocations within an active writer transaction.
 
-    We must check that there is capacity for each allocation.
-    If there is not we roll back the entire set.
+    This helper performs capacity checks, writes allocations, increments
+    resource provider and consumer generations, and cleans up consumers with no
+    remaining allocations. It must be called from within an active
+    ``placement_context_manager.writer`` transaction and does not perform
+    server-side conflict retries.
 
     :raises `exception.ResourceClassNotFound` if any resource class in any
             allocation in allocs cannot be found in either the DB.
@@ -461,6 +462,27 @@ def _set_allocations(context, allocs):
         context, consumers_to_check)
 
 
+@oslo_db_api.wrap_db_retry(max_retries=5, retry_on_deadlock=True)
+@db_api.placement_context_manager.writer
+def _set_allocations(context, allocs, before_write=None):
+    """Write a set of allocations in a database transaction.
+
+    We must check that there is capacity for each allocation.
+    If there is not we roll back the entire set.
+
+    :param context: `placement.context.RequestContext` object.
+    :param allocs: List of `Allocation` objects to write.
+    :param before_write: Optional callable executed within the same writer
+                         transaction before writing allocations so any
+                         additional updates (such as consumer attribute
+                         updates) commit or roll back atomically with the
+                         allocations.
+    """
+    if before_write is not None:
+        before_write()
+    replace_all_in_transaction(context, allocs)
+
+
 def get_all_by_resource_provider(context, rp):
     db_allocs = _get_allocations_by_provider_id(context, rp.id)
     # Build up a list of Allocation objects, setting the Allocation object
@@ -541,7 +563,7 @@ def get_all_by_consumer_id(context, consumer_id):
     return alloc_list
 
 
-def replace_all(context, alloc_list):
+def replace_all(context, alloc_list, before_write=None):
     """Replace the supplied allocations.
 
     :note: This method always deletes all allocations for all consumers
@@ -549,18 +571,36 @@ def replace_all(context, alloc_list):
            the consumer's allocations with the Allocation objects. In doing
            so, it will end up setting the Allocation.id attribute of each
            Allocation object.
+
+    :note: This method must NOT be called from within an existing database
+           transaction. Each retry attempt must execute in a fresh database
+           transaction so that under REPEATABLE-READ isolation the capacity
+           check reads committed allocations from concurrent transactions
+           instead of a stale snapshot. Use ``before_write`` for work that
+           must commit or roll back atomically with each attempt, or call
+           ``replace_all_in_transaction`` directly when already inside an
+           outer transaction.
+
+    :param context: `placement.context.RequestContext` object.
+    :param alloc_list: List of `Allocation` objects to write.
+    :param before_write: Optional callable executed at the start of each
+                         writer transaction attempt before writing allocations.
     """
     # Retry _set_allocations server side if there is a
     # ResourceProviderConcurrentUpdateDetected. We don't care about
     # sleeping, we simply want to reset the resource provider objects
-    # and try again. For sake of simplicity (and because we don't have
-    # easy access to the information) we reload all the resource
-    # providers that may be present.
+    # and try again in a fresh database transaction. For sake of simplicity
+    # (and because we don't have easy access to the information) we reload
+    # all the resource providers that may be present.
     retries = context.config.placement.allocation_conflict_retry_count
     while retries:
         retries -= 1
         try:
-            _set_allocations(context, alloc_list)
+            if before_write is not None:
+                _set_allocations(context, alloc_list,
+                                 before_write=before_write)
+            else:
+                _set_allocations(context, alloc_list)
             break
         except exception.ResourceProviderConcurrentUpdateDetected:
             LOG.debug('Retrying allocations write on resource provider '
@@ -570,17 +610,8 @@ def replace_all(context, alloc_list):
                 alloc.resource_provider.uuid for alloc in alloc_list)
             seen_rps = {}
             for rp_uuid in alloc_rp_uuids:
-                # NOTE(melwitt): We use a separate database transaction to read
-                # the resource provider because we might be wrapped in an outer
-                # database transaction when we reach here. We want to get an
-                # up-to-date generation value in case a racing request has
-                # changed it after we began an outer transaction and this is
-                # the first time we are reading the resource provider records
-                # during our transaction.
-                db_context_manager = db_api.placement_context_manager
-                with db_context_manager.reader.independent.using(context):
-                    seen_rps[rp_uuid] = rp_obj.ResourceProvider.get_by_uuid(
-                        context, rp_uuid)
+                seen_rps[rp_uuid] = rp_obj.ResourceProvider.get_by_uuid(
+                    context, rp_uuid)
             for alloc in alloc_list:
                 rp_uuid = alloc.resource_provider.uuid
                 alloc.resource_provider = seen_rps[rp_uuid]

@@ -1,0 +1,14 @@
+---
+fixes:
+  - |
+    Fixed `bug #2191736`_, a race condition during concurrent allocation
+    writes under ``REPEATABLE-READ`` database isolation (the default in
+    MySQL/MariaDB and Percona XtraDB) where server-side retries on
+    ``ResourceProviderConcurrentUpdateDetected`` reused an outer database
+    transaction's stale snapshot while reloading the bumped resource provider
+    generation from an independent reader transaction, allowing resource
+    providers to be overcommitted beyond their inventory capacity. Each retry
+    attempt now executes consumer attribute updates and allocation writes in a
+    fresh database transaction.
+
+    .. _bug #2191736: https://launchpad.net/bugs/2191736

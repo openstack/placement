@@ -349,3 +349,88 @@ class ReshapeTestCase(tb.PlacementDbBaseTestCase):
         self.assertRaises(
             exception.ConcurrentUpdateDetected,
             reshaper.reshape, self.ctx, after_inventories, after_allocs)
+
+    def test_reshape_concurrent_allocation_provider_update(self):
+        """Verify reshape() fails immediately without retrying when a provider
+        referenced only in allocations has a concurrent generation update,
+        rolling back interim inventory changes.
+        """
+        i1_uuid = uuids.instance1
+        i1_consumer = consumer_obj.Consumer(
+            self.ctx, uuid=i1_uuid, user=self.user_obj,
+            project=self.project_obj)
+        i1_consumer.create()
+
+        i2_uuid = uuids.instance2
+        i2_consumer = consumer_obj.Consumer(
+            self.ctx, uuid=i2_uuid, user=self.user_obj,
+            project=self.project_obj)
+        i2_consumer.create()
+
+        cn1 = self._create_provider('cn1')
+        tb.add_inventory(cn1, 'VCPU', 16)
+        tb.add_inventory(cn1, 'MEMORY_MB', 32768)
+
+        # Separate provider referenced only in allocations, not in inventories.
+        ss = self._create_provider('ss')
+        tb.add_inventory(ss, 'DISK_GB', 1000)
+
+        alloc_obj.replace_all(self.ctx, [
+            alloc_obj.Allocation(
+                resource_provider=cn1, resource_class='VCPU',
+                consumer=i1_consumer, used=2),
+            alloc_obj.Allocation(
+                resource_provider=cn1, resource_class='MEMORY_MB',
+                consumer=i1_consumer, used=1024),
+        ])
+
+        cn1_numa0 = self._create_provider('cn1_numa0', parent=cn1.uuid)
+        after_inventories = {
+            cn1: [
+                inv_obj.Inventory(
+                    resource_provider=cn1,
+                    resource_class='MEMORY_MB', total=32768, reserved=0,
+                    max_unit=32768, min_unit=1, step_size=1,
+                    allocation_ratio=1.0),
+            ],
+            cn1_numa0: [
+                inv_obj.Inventory(
+                    resource_provider=cn1_numa0,
+                    resource_class='VCPU', total=8, reserved=0,
+                    max_unit=8, min_unit=1, step_size=1,
+                    allocation_ratio=1.0),
+            ],
+        }
+
+        i1_consumer = consumer_obj.Consumer.get_by_uuid(self.ctx, i1_uuid)
+        after_allocs = [
+            alloc_obj.Allocation(
+                resource_provider=cn1_numa0, resource_class='VCPU',
+                consumer=i1_consumer, used=2),
+            alloc_obj.Allocation(
+                resource_provider=cn1, resource_class='MEMORY_MB',
+                consumer=i1_consumer, used=1024),
+            alloc_obj.Allocation(
+                resource_provider=ss, resource_class='DISK_GB',
+                consumer=i1_consumer, used=100),
+        ]
+
+        # Simulate another thread concurrently allocating on ss, bumping ss's
+        # generation after reshape() captured its copy of ss.
+        ss_concurrent = rp_obj.ResourceProvider.get_by_uuid(self.ctx, ss.uuid)
+        alloc_obj.replace_all(self.ctx, [
+            alloc_obj.Allocation(
+                resource_provider=ss_concurrent, resource_class='DISK_GB',
+                consumer=i2_consumer, used=200),
+        ])
+
+        self.assertRaises(
+            exception.ResourceProviderConcurrentUpdateDetected,
+            reshaper.reshape, self.ctx, after_inventories, after_allocs)
+
+        # Interim inventory changes on cn1 and cn1_numa0 must be rolled back.
+        cn1_inv = inv_obj.get_all_by_resource_provider(self.ctx, cn1)
+        self.assertEqual({'VCPU', 'MEMORY_MB'},
+                         {inv.resource_class for inv in cn1_inv})
+        numa0_inv = inv_obj.get_all_by_resource_provider(self.ctx, cn1_numa0)
+        self.assertEqual([], numa0_inv)

@@ -14,14 +14,17 @@
 import collections
 
 from oslo_log import log as logging
+from oslo_utils import excutils
 import webob
 
 from placement import db_api
 from placement import errors
 from placement import exception
+from placement.objects import allocation as alloc_obj
 from placement.objects import consumer as consumer_obj
 from placement.objects import consumer_type as consumer_type_obj
 from placement.objects import project as project_obj
+from placement.objects import reshaper
 from placement.objects import user as user_obj
 
 
@@ -241,19 +244,82 @@ def update_consumers(consumers, request_attrs):
             consumer.update()
 
 
-@db_api.placement_context_manager.writer
-def update_consumers_and_create_allocations(ctx, consumers, request_attrs,
-                                            alloc_func):
-    """Update consumers and create allocations in one database transaction.
+def update_consumers_and_replace_allocations(ctx, consumers, request_attrs,
+                                             allocations):
+    """Update consumers and replace allocations atomically per retry attempt.
+
+    Consumer attribute updates and allocation writes execute together inside
+    each writer transaction attempt of ``alloc_obj.replace_all()``. Keeping the
+    transaction boundary inside the retry loop ensures that a resource provider
+    generation conflict rolls back the entire transaction (including consumer
+    updates) and retries in a fresh transaction with an up-to-date database
+    read view.
 
     :param ctx: the RequestContext
-    :param consumers: a list of Consumer objects
+    :param consumers: an iterable of Consumer objects
     :param request_attrs: a dict of RequestAttr objects by consumer_uuid
-    :param alloc_func: a function that will write allocations
+    :param allocations: a list of Allocation objects to write
     """
-    # Update consumer attributes if requested attributes are different.
-    # NOTE(melwitt): This will not raise ConcurrentUpdateDetected, that
-    # happens later in AllocationList.replace_all()
-    update_consumers(consumers, request_attrs)
+    consumers = list(consumers)
+    original_attrs = {
+        consumer.uuid: (
+            consumer.project,
+            consumer.user,
+            consumer.consumer_type_id,
+        )
+        for consumer in consumers
+    }
 
-    alloc_func()
+    def _restore_consumers():
+        for consumer in consumers:
+            (consumer.project,
+             consumer.user,
+             consumer.consumer_type_id) = original_attrs[consumer.uuid]
+
+    def _update_consumers():
+        # Restore original in-memory consumer attributes before each attempt so
+        # that if a previous transaction rolled back (due to a resource
+        # provider generation conflict or database deadlock),
+        # update_consumers() still sees the differences and re-applies the DB
+        # updates in the new transaction.
+        _restore_consumers()
+        # NOTE(melwitt): This will not raise ConcurrentUpdateDetected, that
+        # happens later in replace_all_in_transaction().
+        update_consumers(consumers, request_attrs)
+
+    try:
+        alloc_obj.replace_all(ctx, allocations, before_write=_update_consumers)
+    except Exception:
+        with excutils.save_and_reraise_exception():
+            _restore_consumers()
+
+
+@db_api.placement_context_manager.writer
+def update_consumers_and_reshape(ctx, consumers, request_attrs,
+                                 inventories, allocations):
+    """Update consumers and reshape in one database transaction.
+
+    :param ctx: the RequestContext
+    :param consumers: an iterable of Consumer objects
+    :param request_attrs: a dict of RequestAttr objects by consumer_uuid
+    :param inventories: dict of ResourceProvider to list of Inventory objects
+    :param allocations: a list of Allocation objects to write
+    """
+    consumers = list(consumers)
+    original_attrs = {
+        consumer.uuid: (
+            consumer.project,
+            consumer.user,
+            consumer.consumer_type_id,
+        )
+        for consumer in consumers
+    }
+    try:
+        update_consumers(consumers, request_attrs)
+        reshaper.reshape(ctx, inventories, allocations)
+    except Exception:
+        with excutils.save_and_reraise_exception():
+            for consumer in consumers:
+                (consumer.project,
+                 consumer.user,
+                 consumer.consumer_type_id) = original_attrs[consumer.uuid]
